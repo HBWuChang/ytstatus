@@ -1,6 +1,6 @@
-# YouTrack Status for SwiftBar
+# YouTrack / RT Status for SwiftBar
 
-状态栏每分钟查询一次 YouTrack，显示符合 `config.json` 中搜索条件的 issue 数量和本人当月排名。点击展开后可逐条打开未完成 issue，也可一次打开全部；菜单下方同时展示月榜前若干名。
+状态栏每分钟查询一次 YouTrack 或 RT（Plane），显示符合 `config.json` 中搜索条件的 issue 数量。点击展开后可逐条打开未完成 issue，也可一次打开全部。YouTrack 模式额外展示本人当月排名与月榜；RT 模式的月榜已停用（RT 未提供完成时间）。
 
 未完成 issue 按 `Expiration time` 升序排列，并在编号前显示北京时间；未设置过期时间的 issue 排在最后。字段名和时区可通过 `config.json` 的 `expiration_field`、`timezone` 调整。
 
@@ -8,6 +8,7 @@
 
 - `plugins/youtrack-count.1m.py`：SwiftBar 插件
 - `config.json`：YouTrack 地址、令牌和搜索条件（权限应为 `600`，且不会被 Git 跟踪）
+- `rt-auth.json`：RT 模式下的 Keycloak 登录凭据（可复制 `rt-auth.example.json`，权限 `600`，已被忽略）
 
 ## 使用
 
@@ -22,6 +23,56 @@
 
 安装 Skill 位于 `skills/ytstatus-setup/SKILL.md`。在 Codex 中可使用 `$ytstatus-setup`；其他 AI 可直接读取该文件，并按其中流程询问安装位置、协助创建 YouTrack Token、按岗位配置查询及完成 SwiftBar 验收。
 
+
+## RT（Plane）适配
+
+`https://rt.utui.cc/mason/` 基于 Plane Community Edition。插件改用 **工作区级接口** `GET /api/workspaces/{workspace}/issues/`，该接口只接受 `Cookie: session-id`，不接受个人令牌（`X-API-Key` 访问 `/api/...` 一律 401；v1 API 没有等价端点，且此版本明确拒绝 PQL/filters、工单列表也不返回自定义字段）。会话通过 RT 的 Keycloak 自动登录获得，与 `viptest-vip.1m.py` 是同一个 realm（`auth.successfulmatch.com/realms/ms`，`client_id=rt_system`）。
+
+在本地 `config.json` 增加以下字段即可启用；原 YouTrack 字段及其他插件配置保留：
+
+```json
+{
+  "provider": "plane",
+  "plane": {
+    "base_url": "https://rt.utui.cc",
+    "workspace": "mason",
+    "state_names": ["Todo"],
+    "project_ids": []
+  }
+}
+```
+
+登录凭据放在与 `config.json` 同目录的 `rt-auth.json`（首次可复制 `rt-auth.example.json`，并执行 `chmod 600 rt-auth.json`）：
+
+```json
+{
+  "username": "you@example.com",
+  "password": "Keycloak 密码",
+  "totp": "otpauth-migration://offline?data=... 或 otpauth://totp/... 或 Base32 密钥"
+}
+```
+
+- 登录流程：`GET /auth/keycloak/` → Keycloak 密码表单（`kc-form-login`）→ TOTP 表单（`kc-otp-login-form`）→ 回调 `https://rt.utui.cc/auth/keycloak/callback/`，落到 `session-id` cookie（有效期 7 天）。
+- `state_names` 精确匹配状态名（不区分大小写），默认只统计分配给当前登录用户的 Todo，不含 UI Todo。插件启动时会用 `/api/workspaces/{workspace}/states/` 把名称解析成状态 id，之后用服务端 `filters` 过滤。
+- `project_ids` 为空时统计可见的所有项目；填写项目 UUID 会作为 `project_id__in` 下发；任一项目不可访问时报错而不是显示残缺总数。
+- 菜单日期直接取 RT 自定义字段 `Expiration time` 的**当前值**（默认属性 id 为 `customproperty_eae923a5-714e-56a6-bcd9-e079260ff689`，可用 `expiration_property` 覆盖），按时间升序并显示北京时间；空值显示“未设置过期时间”。若该属性值不是带时区的 ISO 时间会直接报错，不会静默当成“无过期时间”。
+- 月榜功能已停用：RT 迁移后 `completed_at` 全部为空，`completed_at__gte` 查询始终返回 0，因此不再请求 `members/`，菜单也不再显示排名。原实现保留在 `get_monthly_ranking` 的注释说明里。
+- 请求与缓存（每页固定 100 条，与浏览器抓包一致）：
+
+  | 场景 | 请求 | 说明 |
+  | --- | --- | --- |
+  | 冷启动 / 元数据过期（7 天） | 4 | `users/me` + `projects` + `states` + `issues` |
+  | 每轮刷新 | 1 | 仅 `issues?per_page=100&filters=…`，26 条约 140KB |
+  | 60 秒内重复刷新 | 0 | 命中 `.rt-cache.json` |
+  | `--refresh` | 1 | 跳过数据缓存与互斥，复用登录态 |
+  | `--relogin` | 5 | 强制重新登录并重建元数据 |
+
+- 失效兜底：`401/403` 或 `filters` 被拒（400 `invalid_filter_field`）时自动重建会话与元数据并重试一次；登录失败（密码、TOTP、Keycloak 页面变更）会显示可读错误而不是 0 条。
+- `.rt-cache.json`（数据，60 秒）与 `.rt-meta.json`（登录态 + 用户/状态/项目映射，7 天）权限均为 `600`，已随 `.rt-*` 加入 Git 忽略；`rt-auth.json` 同样被忽略。
+- 切回旧系统：将顶层 `provider` 改为 `youtrack`，原查询和报表配置继续有效。
+
+凭据只存于未跟踪的本地文件（`config.json`、`rt-auth.json`，权限 `600`），不写入插件源码。验证命令：`python3 -m unittest discover -s tests -v`。
+
 ## VIPTest 一天会员插件
 
 `plugins/viptest-vip.1m.py` 提供菜单项 **添加一天会员（测试账号）**。依赖 Python 3 标准库，无需 pip 安装。当前 SwiftBar 已使用本仓库 `plugins` 目录时，刷新插件即可出现 `VIP +1`。
@@ -32,6 +83,7 @@
 - `password`：Keycloak 登录密码。
 - `target_email`：要添加会员的账号邮箱，可以与登录账号不同。
 - `basic_username` / `basic_password`：VIPTest 网站网关的 HTTP Basic 凭据，仅发送给 `https://www.viptest.co`，不会转发给 Keycloak。
+- `site_auth`：网站网关改用 cookie 后必填。从已登录浏览器复制 `site_auth` cookie 的值（DevTools → Application → Cookies → `https://www.viptest.co`）。网关会随每次响应续期 7 天，长期不用需重新复制。
 - `totp`：单账号 Google Authenticator 迁移链接、普通 `otpauth://totp/` 链接或 Base32 密钥。多账号迁移链接会拒绝执行。
 
 操作步骤：
@@ -69,3 +121,22 @@ python3 plugins/viptest-vip.1m.py --add --debug
 ```
 
 2026-10-27 实际运行在登录入口失败：原插件 User-Agent 得到 HTTP 405 人机验证页；使用浏览器格式请求头后得到 HTTP 401，`WWW-Authenticate` 表示网关要求 HTTP Basic 认证。随后加入用户提供的 HTTP Basic 凭据，完整登录与会员提交成功（后台返回 `ret=1`）。`--debug` 也适用于 `--check`。
+
+## 剪贴板键盘输入插件
+
+`plugins/type-clip.1m.py` 提供菜单 `⌨️`：点菜单项后等待 2 / 3 / 5 秒，再把剪贴板文本当作真实键盘按键打到当前焦点窗口。等待时间用于把焦点切到目标输入框。
+
+- 只用 Python 3 标准库：`pbpaste` 读剪贴板，`ctypes` 直调 CoreGraphics 的 `CGEventCreateKeyboardEvent` / `CGEventSetFlags` / `CGEventPost`，不需要 pyobjc 或 cliclick。
+- 按 US 键盘键码逐字发 keydown/keyup；大写和符号额外发真实的 Shift 按下/抬起事件，按键前停 4ms，避免系统把修饰键和字符键合并。每个字符间隔 8ms（约 120 字符/秒）。
+- 只支持 ASCII：中文、emoji 等非 ASCII 字符会被跳过并统计提示。菜单会显示剪贴板里有多少字符可输入、多少会被跳过。
+- 输入法自动切换：当前是拼音等非 ASCII 输入法时按键会被输入法吃掉，所以打字前临时切到系统 ASCII 布局（一般是 ABC），打完自动还原原输入法。
+- 换行 / Tab / 退格映射成 Return(36) / Tab(48) / Delete(51)；只去掉结尾换行（避免误回车提交）。
+- 需要 **系统设置 → 隐私与安全性 → 辅助功能** 勾选 SwiftBar，否则系统静默丢弃键盘事件。菜单会显示权限状态，未授权时有授权按钮和设置页跳转。
+- 键码映射已用 `UCKeyTranslate` 对 ABC 布局逐个校对（100 个字符全部一致）。
+
+命令行验证（1 秒延迟）：
+
+```sh
+printf 'abcABC 中文123 !@#$\tTab' | pbcopy
+python3 plugins/type-clip.1m.py --type 1
+```

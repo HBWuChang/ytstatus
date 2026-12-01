@@ -1,106 +1,85 @@
 {
-  "createdAt": "2026-09-18T01:40:30.145Z",
-  "updatedAt": "2026-09-18T01:55:09.830Z",
+  "createdAt": "2026-11-11T04:14:51.546Z",
+  "updatedAt": "2026-11-11T06:03:28.747Z",
   "projectDir": "/Users/cd022/HBWuChang/code/ytstatus",
-  "plan": "查看未命名文件夹下的三组请求相应示例,我想实现一个swiftbar插件置于plugins中;提供两个选项,一个是获取一张当前adb连接设备的屏幕截图并置于下载文件夹中,另一个是不仅获取截图,还参考66号和67号请求上传图片并在上传完成后复制view_url到剪切板,最好能在复制后弹出通知",
+  "plan": "查看/Users/cd022/HBWuChang/code/ytstatus/未命名文件夹/（配置token后删除括号部分）config.json,能否改为使用该接口,且一次只请求100条",
   "turns": [
     {
-      "question": "上传鉴权（s.utui.cc 的 session_id cookie）从哪来？",
-      "recommendedAnswer": "在 config.json 新增 utui 段存放 session_id，请求 get_upload_url 时带上 Cookie: session_id=...；401/403 时在菜单提示用户去浏览器刷新。",
-      "userAnswer": "使用 config.json 存储 session_id，请求失败时提醒用户手动更新",
+      "question": "新接口 GET /api/workspaces/mason/issues/ 的认证方式与分页/过滤能力是否满足替换条件？（代码库+实测已确认）",
+      "recommendedAnswer": "满足列表获取需求，但认证只能用 session cookie",
+      "userAnswer": "实测确认：① 认证——PAT（X-API-Key / Bearer）访问 /api/... 全部 401，仅 /api/v1/... 认 PAT；该接口只认 Cookie: session-id（csrftoken 同时发送反而 401），过期后无脚本登录（/api/instances/ 显示 is_keycloak_only=true、email/password 与 magic login 均关闭，/auth/sign-in/ 返回 403 KEYCLOAK_LOGIN_REQUIRED）。② 分页——per_page 支持 100/200/500/1000，返回 total_results/total_pages/next_cursor（如 100:1:0）。③ 过滤——filters 允许 assignee_id__in、state_id__in、project_id__in、completed_at__gte，拒绝 state__group__in、state__group、name__icontains。④ 数据——响应含 97 个字段（72 个 customproperty_*），约 3.6–5.5KB/issue，100 条约 360–550KB；含 state_id/state__group/project_id/sequence_id/archived_at/is_draft/assignee_ids，但没有 idReadable（需 projects 的 identifier 拼接）。",
       "decisionStatus": "resolved",
-      "notes": "不做自动登录/不读浏览器 cookie。config.json 已 gitignore，与现有 token 存放方式一致。失败提示需落在 SwiftBar 菜单文字上（插件无终端）。"
+      "notes": "配套可用的 workspace 级端点：/api/workspaces/mason/projects/（含 identifier）、/api/workspaces/mason/states/（name→id 全量）、/api/users/me/、members/，均 cookie 认证。旧 /api/v1/... 路径对 cookie 返回 401。"
     },
     {
-      "question": "“当前 adb 连接设备”怎么定（0 台 / 1 台 / 多台）？",
-      "recommendedAnswer": "解析 adb devices 中状态为 device 的列表：0 台显示“未连接设备”且条目置灰；1 台直接用；≥2 台标题用第一台，子菜单按序列号列出，每台各带“截图 / 截图并上传”。",
-      "userAnswer": "按建议实现：0 台置灰提示，1 台直接用，多台时子菜单按序列号分列并各带两个操作",
+      "question": "新接口返回的 customproperty_* 中哪个是 \"Expiration time\"，能否替代逐 issue 的 activities 查询？",
+      "recommendedAnswer": "customproperty_eae923a5-714e-56a6-bcd9-e079260ff689 即过期时间",
+      "userAnswer": "实测核对：customproperty_eae923a5-714e-56a6-bcd9-e079260ff689 的 ISO 值（分钟精度、形如 2026-11-15T08:20:00Z）与 .rt-cache.json 中 26 条 expiration_ms 逐条比对，25/26 完全一致；DE4-355353 不一致（property=2026-11-13T09:00:00Z，activities 最近变更记录=2026-11-11T00:00:00Z，property 更新），说明 property 是当前真实值、activities 是历史记录。",
       "decisionStatus": "resolved",
-      "notes": "不用固定 device_serial；每次都动态解析，保证换设备/重插即生效。"
+      "notes": "去掉 activities 逐条查询后，26 次请求归零。另实测 completed_at 全为 null（连 state__group=completed 的 27 行也是 null），completed_at__gte=2026-11-01 全 workspace 返回 0 → 月榜数据不可得。"
     },
     {
-      "question": "新插件形态与刷新频率：单文件还是拆分？文件名带不带刷新周期？是否需要额外的“复制最近一次链接”条目？",
-      "recommendedAnswer": "单个插件 plugins/adb-shot.py，文件名不带刷新周期（启动时跑一次 + 手动刷新/点击后 refresh=true），标题为 sfimage 图标；菜单含“截图到下载文件夹”“截图并上传·复制链接”“最近一次状态行”“立即刷新”；不采纳每分钟轮询与拆两文件方案。",
-      "userAnswer": "如你建议（采用单文件 adb-shot.py、无刷新周期、上述菜单结构；不拆两插件；额外“复制最近链接”条目暂不加入）",
+      "question": "用现有 API Key（X-API-Key，PAT）能否实现同一条查询（工作区级、服务端过滤、每页 100、直接带过期时间）？",
+      "recommendedAnswer": "不能：PAT 只有更弱的 v1 API，缺过滤和 customproperty",
+      "userAnswer": "实测不能。① `/api/workspaces/mason/issues/` 用 X-API-Key / X-Api-Key / Authorization: Api-Key / Bearer 全部 401，仅 session-id cookie 200；v1 侧无等价端点（`/api/v1/workspaces/mason/issues/`、`/api/v1/workspaces/mason/states/` 均 404，只有 `.../projects/{id}/work-items/`）。② v1 work-items 对 filters/pql 直接 400：\"PQL and structured filters are not supported on this RT edition. Remove the pql/filters parameter and filter results client-side\"，服务端过滤不可用。③ v1 work-items 列表与详情都不返回 customproperty_*（键里完全没有），`/properties/` 404，只有 `/activities/` 200 —— 过期时间只能靠逐条 activities。④ 但 v1 `per_page=1000` 可用，且 `fields=` 生效：全字段 1000 条 2.5MB/39.4s，`fields=id,name,state,assignees` 只有 0.3MB/3.5s；39.4s 超过插件 timeout=30 会触发重试（当前冷同步 20 次 work-items 请求 = 10 页 × 2 次重试的来源）。⑤ 项目总量：12 个项目，仅 2 个有 issue（DE4=8353、ENGINEER=70，共 8423）。",
       "decisionStatus": "resolved",
-      "notes": "插件目录确认 /Users/cd022/HBWuChang/code/ytstatus/plugins。“复制最近一次 view_url”列为待定可选增强，实现前若需要可再问。"
+      "notes": "请求数结论：现状 51 次；PAT 优化路线 = 1(me)+1(projects)+10(work-items@1000+fields)+2(states)+1(members)+26(activities) ≈ 41 次且无法去掉过期时间查询；cookie 新接口路线 = 1(me)+1(states)+1(projects)+1(issues@100，state_id__in+assignee 过滤后 26 条) ≈ 4 次，但需手动续 cookie、且月榜数据缺失。"
     },
     {
-      "question": "本地保存与上传格式：本地存 PNG 还是 JPEG？上传如何转 JPEG？",
-      "recommendedAnswer": "本地存 PNG（adb-SERIAL-时间戳.png，落 ~/Downloads），上传前用 sips 转 JPEG q85 到 TMPDIR 临时文件，上传后删除；回退方案 adb shell screencap + pull。",
-      "userAnswer": "a：本地也存 JPEG，不走“本地 PNG + 临时 JPEG”双份",
+      "question": "plugins/viptest-vip.1m.py 的 Keycloak 登录逻辑能否复用于 rt.utui.cc 登录（拿到可用的 session-id）？",
+      "recommendedAnswer": "能：同一 Keycloak realm（auth.successfulmatch.com/realms/ms），流程完全一致",
+      "userAnswer": "实测成功。① RT 的 `/auth/keycloak/` 返回 302 → `https://auth.successfulmatch.com/realms/ms/protocol/openid-connect/auth?client_id=rt_system&redirect_uri=https%3A%2F%2Frt.utui.cc%2Fauth%2Fkeycloak%2Fcallback%2F&code_challenge_method=S256`，与 viptest 同一 realm（ms）、同一账号。② 复用 viptest 的 `otp_settings`/`totp`/`Page`：KC 登录页 `kc-form-login` → 提交 username/password → `kc-otp-login-form` → 提交 TOTP → 回调 `https://rt.utui.cc/auth/keycloak/callback/` → 落地 `https://rt.utui.cc/?next_path=/mason`，拿到 `session-id`（128 字符，Max-Age=604800 即 7 天），另有 KEYCLOAK_*/csrftoken。③ 该 session 直接可用：`/api/workspaces/mason/issues/?per_page=1` → 200。④ 注意 cookie 只发 session-id，附带 csrftoken 会 401。⑤ 端到端验证新方案：me + projects + states + issues(per_page=100, filters=assignee_id__in+state_id__in(Todo×12)) = 4 次请求、6.0s，取回 26 条，与现有 .rt-cache.json 的 26 条 id 集合完全一致（26/26），过期时间取自 customproperty_eae923a5-714e-56a6-bcd9-e079260ff689 正确。",
       "decisionStatus": "resolved",
-      "notes": "screencap 只能出 PNG，所以流程为：exec-out screencap -p 写到 TMPDIR 的 png → sips 转 q85 JPEG 落 ~/Downloads/adb-SERIAL-YYYYMMDD-HHMMSS.jpg → 删除临时 png → 上传同一个 jpg（size 取该文件字节数）。回退路径保留。"
+      "notes": "第 1 步必须禁用自动重定向才能拿到 Keycloak authorize URL（viptest 的 Client 是跟随重定向并靠页面链接抓取，需改）。viptest 的 checked_url 白名单只允许 www.viptest.co / auth.successfulmatch.com，需加入 rt.utui.cc；GatewayAuth 的 Basic 认证只对 viptest.co 生效，RT 不需要。登录只在 401/过期时触发，约 5 次 HTTP 往返/7 天。"
     },
     {
-      "question": "上传成功后的通知怎么弹？失败怎么呈现？",
-      "recommendedAnswer": "osascript display notification：成功=标题“截图已上传”+正文 view_url+提示音；失败=标题“截图上传失败”+原因；通知调不动就静默忽略，真实状态写菜单“最近一次”行并落状态文件（~/.cache/adb-shot-state.json）。",
-      "userAnswer": "如你建议（用 osascript display notification，成功/失败各一条，失败静默兜底 + 菜单状态行 + 状态文件）",
+      "question": "子 issue 口径：sub_issue=false 排除，还是包含？",
+      "recommendedAnswer": "包含子 issue（保持现有 counts 语义）",
+      "userAnswer": "子 issue 包含（不传 sub_issue=false）",
       "decisionStatus": "resolved",
-      "notes": "不用 display dialog（会阻塞后台任务），不引入 terminal-notifier 依赖。"
+      "notes": "实测当前 26 条中 sub_issue 包含/排除结果相同（均为 26 条、0 条有 parent_id），故该口径目前无成本，但语义上保持包含更安全。"
     },
     {
-      "question": "复制进剪贴板的内容格式？",
-      "recommendedAnswer": "只复制纯文本 view_url（它本身是 image/jpeg 图片直链；preview_url 与之同值无额外价值）。",
-      "userAnswer": "纯文本 view_url",
+      "question": "过期时间来源：直接读 customproperty_eae923a5… 还是保留逐条 activities？",
+      "recommendedAnswer": "直接读 property（删掉 activities 逐条查询）",
+      "userAnswer": "直接读 property",
       "decisionStatus": "resolved",
-      "notes": "不复制 Markdown/HTML 多类型；不复制 66 响应 JSON。"
+      "notes": "删除 plane_list(activities) 与 expiration_from_activities 后，26 次请求归零；菜单文案需从「取最新字段变更记录」改为「取当前过期时间字段值」。"
     },
     {
-      "question": "config.json 新增字段结构？",
-      "recommendedAnswer": "新增嵌套段 utui（session_id、endpoint）与 adb_shot（adb_path、screenshot_dir、notify、jpeg_quality），现有键不动；adb_path 空时按固定顺序自动探测；session_id 空时点击只提示不报错。",
-      "userAnswer": "如你建议（utui / adb_shot 两个嵌套段，不改现有键，adb_path 自动探测，screenshot_dir 支持 ~，notify 与 jpeg_quality 可配）",
       "decisionStatus": "resolved",
-      "notes": "不采用全扁平键，也不拆独立配置文件。config.json 已 gitignore、权限 600，session_id 与 token 同级保护。"
+      "notes": "月榜相关代码（plane_month_ranking、members 请求、排名渲染）注释掉而非删除；members 请求随之一并去掉，菜单不再显示 #排名 与 Top N。",
+      "question": "月榜排名如何处理？",
+      "recommendedAnswer": "注释掉月榜功能（数据源 completed_at 全为 null）",
+      "userAnswer": "注释月榜功能"
     },
     {
-      "question": "上传要不要再做一次校验（按 68 号那样 GET 图片验证）？",
-      "recommendedAnswer": "只认 HTTP 状态码：S3 返回 2xx 即成功，直接用 66 响应里的 view_url 复制+通知，不再 GET 验证；errors 非空当失败并显示文案；S3 非 2xx 时本地 jpg 保留不删。",
-      "userAnswer": "如你建议（只认状态码，不 GET 验证；errors 非空即失败；失败保留本地 jpg）；并要求后续问题把推荐答案作为选项之一列出",
       "decisionStatus": "resolved",
-      "notes": "不做自动重试。后续提问格式改为：选项 A（推荐）/ B / C。"
+      "notes": "与抓包一致：per_page=100；若 total_results > 100 仍需按 next_cursor 续页（当前 26 条只需 1 页）。",
+      "question": "每页条数怎么定？",
+      "recommendedAnswer": "固定 per_page=100，需要时按 cursor 续页",
+      "userAnswer": "每次按抓包请求参数只请求 100 条"
     },
     {
-      "question": "“仅截图”那条路径的行为？",
-      "recommendedAnswer": "只改菜单不弹通知：静默写本地 jpg，“最近一次”行显示 截图已保存 · 文件名 并带 file:// href，失败显示红字原因。",
-      "userAnswer": "选项 A（仅截图不弹通知，只更新菜单“最近一次”行，成功行 href 指向本地文件，失败红字）",
       "decisionStatus": "resolved",
-      "notes": "“截图并上传”仍按 Q5 弹通知。仅截图路径不触发 osascript。"
+      "notes": "请求预算：冷启动 4 次（me/projects/states/issues，6.3s）→ 之后每轮 1 次 issues（1.0s，141KB，26 条/1 页）；session 7 天内复用，过期才重登（约 5 次 HTTP 往返/7 天）。元数据缓存放 .rt-meta.json，登录态放同一文件或 .rt-cache 内。",
+      "question": "缓存登录态与用户/状态/项目映射后，每轮刷新能否压到 1 次请求？",
+      "recommendedAnswer": "能：冷启动 4 次，之后每轮 1 次 issues 请求",
+      "userAnswer": "能——实测冷启动 4 请求 6.3s，热刷新 1 请求 1.0s（仅 /api/workspaces/mason/issues/?per_page=100&filters=assignee_id__in+state_id__in），26 条 141KB，连续两轮均稳定 1 次"
     },
     {
-      "question": "README / skill 文档更不更新？",
-      "recommendedAnswer": "更新 README.md，加“ADB 截图 / 上传插件”一节（两项菜单作用、session_id 获取与更换方法、adb_shot 字段说明），不动 skill。",
-      "userAnswer": "选项 C：只写代码，文档不动",
       "decisionStatus": "resolved",
-      "notes": "README.md 与 skills/ytstatus-setup 均不改。session_id 的获取方式改为通过代码注释或菜单提示行体现。"
+      "notes": "元数据缓存（user id / Todo 状态 id / project identifier）有效期 7 天，与 session 同步；登录成功时、--refresh 时、filters 报 400 或结果异常偏少时立即重建。",
+      "question": "元数据缓存（用户 id、Todo 状态 id、项目 identifier）有效期用多久？",
+      "recommendedAnswer": "7 天，与 session-id 同步；登录成功/--refresh/400 时强制重建",
+      "userAnswer": "TTL 7 天"
     },
     {
-      "question": "菜单渲染时要不要预检（联网 / 跑 adb）？",
-      "recommendedAnswer": "渲染只跑一次 adb devices（本地毫秒级），不发任何 HTTP；session_id 有效性留到点击时才知道；session_id 为空时显示灰字提示。",
-      "userAnswer": "选项 A（渲染只跑 adb devices，不发 HTTP；session_id 为空显示灰字提示；设备未授权/offline 渲染时就标出）",
       "decisionStatus": "resolved",
-      "notes": "标题渲染不被网络阻塞；上传接口只在点击时调用。"
-    },
-    {
-      "question": "session_id 失效后怎么让用户换？",
-      "recommendedAnswer": "失败时菜单多一行 href=\"https://s.utui.cc/\" 的“更新 session_id”，红字写明 session 已失效，用户自行改 config.json；不弹输入框、不写文件。",
-      "userAnswer": "选项 A（红字 + 指向 s.utui.cc 的“更新 session_id”链接，用户自改 config.json；不弹窗、不自动写文件）",
-      "decisionStatus": "resolved",
-      "notes": "401/403 与 errors 非空都归入该提示路径。插件保持只读 config.json。"
-    },
-    {
-      "question": "防并发与超时怎么定？",
-      "recommendedAnswer": "加锁 + 超时：执行前建 ~/.cache/adb-shot.lock（写 pid+时间戳，>60s 视为死锁自动接管），锁存在时点击提示“上一次操作还在进行”；adb 15s 超时，HTTP 各 30s 超时。",
-      "userAnswer": "选项 A（锁文件防双击并发 + adb 15s / HTTP 30s 超时）",
-      "decisionStatus": "resolved",
-      "notes": "锁与状态文件同放 ~/.cache；lock 清理用 try/finally，异常路径也要释放。"
-    },
-    {
-      "question": "是否补回“复制最近一次链接”条目？",
-      "recommendedAnswer": "加一行“复制最近一次链接”（param1=--copy-last），从 ~/.cache/adb-shot-state.json 读 view_url 重新 pbcopy，无历史记录时置灰。",
-      "userAnswer": "选项 B：不加，菜单保持最简（想要链接就重新截图上传）",
-      "decisionStatus": "resolved",
-      "notes": "状态文件仅用于渲染“最近一次”行，不提供重新复制入口。"
+      "notes": "凭据文件与 config.json 同目录（仓库根），仿现有 viptest-config.json / viptest-config.example.json 模式：新增 rt-auth.json（忽略）+ rt-auth.example.json（入库模板）。.gitignore 需补 rt-auth.json 与运行期缓存/会话文件（建议统一 .rt-* 覆盖 .rt-cache/.rt-meta/.rt-session/.rt-cache.lock）。",
+      "question": "Keycloak 登录凭据放哪？gitignore 怎么加？",
+      "recommendedAnswer": "新建 rt-auth.json 放在 config.json 同目录，配 rt-auth.example.json 模板，并加入 .gitignore",
+      "userAnswer": "凭据存于配置文件相同文件夹，添加 gitignore"
     }
   ]
 }

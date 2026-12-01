@@ -17,7 +17,7 @@ import time
 import ssl
 import traceback
 from html.parser import HTMLParser
-from http.cookiejar import CookieJar
+from http.cookiejar import Cookie, CookieJar
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener, HTTPCookieProcessor, HTTPRedirectHandler, Request, BaseHandler
@@ -228,7 +228,13 @@ class GatewayAuth(BaseHandler):
 
 class Client:
     def __init__(self, config=None):
-        self.opener = build_opener(HTTPCookieProcessor(CookieJar()), SafeRedirect(), GatewayAuth(config or {}))
+        config = config or {}
+        self.jar = CookieJar()
+        if config.get('site_auth'):
+            # Gateway cookie copied from the browser; the site refreshes it on every response.
+            self.jar.set_cookie(Cookie(0, 'site_auth', config['site_auth'], None, False, 'www.viptest.co', True,
+                                       False, '/', True, True, None, False, None, None, {}))
+        self.opener = build_opener(HTTPCookieProcessor(self.jar), SafeRedirect(), GatewayAuth(config))
 
     def request(self, url, fields=None, ajax=False, referer=None):
         headers = {'User-Agent': USER_AGENT,
@@ -250,7 +256,7 @@ class Client:
             # Classify known gateway responses, never print raw HTML or headers.
             body = exc.read(65536).lower()
             if exc.headers.get('WWW-Authenticate', '').lower().startswith('basic'):
-                exc.diagnostic = '站点网关要求 HTTP Basic 认证，尚未进入 Keycloak'
+                exc.diagnostic = '站点网关要求认证，尚未进入 Keycloak；请在配置中填入浏览器里的 site_auth cookie 或更新 Basic 凭据'
             elif b'human verification' in body or b'captcha' in body:
                 exc.diagnostic = '站点网关要求人机验证，尚未完成当前请求'
             log(f'HTTP {exc.code}，{time.monotonic() - started:.2f}s')
@@ -326,6 +332,9 @@ def read_config():
     config['target_email'] = config['target_email'].strip()
     if not re.fullmatch(r'[^\s@|]+@[^\s@|]+\.[^\s@|]+', config['target_email']):
         raise PluginError('目标邮箱格式不正确')
+    if config.get('site_auth') is not None:
+        if not isinstance(config['site_auth'], str) or not re.fullmatch(r'[\x21-\x7e]+', config['site_auth']):
+            raise PluginError('site_auth 必须是浏览器 cookie 的原始值（不含空格、分号或换行）')
     otp_settings(config['totp'])
     return config
 

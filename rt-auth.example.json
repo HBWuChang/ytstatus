@@ -1,0 +1,5 @@
+{
+  "username": "evanchang@88vip.site",
+  "password": "",
+  "totp": "粘贴单账号 otpauth-migration://offline?data=...、otpauth://totp/... 或 Base32 密钥"
+}

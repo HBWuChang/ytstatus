@@ -12,6 +12,19 @@ Inspect the checked-out repository before applying these details. At the time th
 - `expiration_field`: optional; defaults in code to `Expiration time`
 - `timezone`: optional; defaults in code to `Asia/Shanghai`
 
+## RT (Plane) keys
+
+Set `provider` to `plane` and fill the nested `plane` object; YouTrack keys stay untouched and take effect again when switching back.
+
+- `base_url`: RT root, must be HTTPS (`https://rt.utui.cc`)
+- `workspace`: workspace slug (`mason`)
+- `state_names`: state names to count, case-insensitive (`["Todo"]`)
+- `project_ids`: optional project UUIDs; empty means every project the account can see
+- `expiration_property`: optional; RT custom property id for `Expiration time`, defaults in code to `customproperty_eae923a5-714e-56a6-bcd9-e079260ff689`
+- `auth_file`: optional; defaults to `rt-auth.json` next to `config.json`
+
+RT no longer uses `token`. The workspace-level endpoint `/api/workspaces/{workspace}/issues/` only accepts a `session-id` cookie, so credentials for the Keycloak realm shared with viptest live in `rt-auth.json` (`username`, `password`, `totp`). Copy `rt-auth.example.json`, fill it, apply mode `600`, and confirm `rt-auth.json` and `.rt-*` are ignored by Git. Session and metadata cache last 7 days; `--relogin` forces a fresh login, `--refresh` only bypasses the 60-second data cache.
+
 Write valid JSON. Apply mode `600` to `config.json`, confirm `.gitignore` excludes it, and use `git status --short` to ensure neither the token nor generated private configuration is staged or tracked. Never display the token while checking the file; inspect key names or redacted values only.
 
 ## SwiftBar integration

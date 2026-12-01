@@ -4,3 +4,9 @@ __pycache__/
 viptest-config.json
 .viptest-state*
 .viptest.lock
+
+rt-auth.json
+.rt-*
+
+sp/auth.json
+sp/run-log.jsonl
