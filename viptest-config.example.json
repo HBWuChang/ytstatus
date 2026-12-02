@@ -3,7 +3,12 @@
   "password": "",
   "target_email": "evanchang@88vip.site",
   "totp": "粘贴单账号 otpauth-migration://offline?data=...、otpauth://totp/... 或 Base32 密钥",
-  "basic_username": "viptest账号",
-  "basic_password": "viptest密码",
-  "site_auth": "浏览器 cookie 中 site_auth 的值"
+  "basic_username": "support",
+  "basic_password": "可选：静态网关密码；留空则由 viptest-site-access.10m.py 自动取密",
+  "site_access_username": "support",
+  "site_access_password": "Site Access 查询页的网关密码（浏览器 Basic 弹窗所填）",
+  "site_access_site": "VIPTest",
+  "site_access_password_ttl": 480,
+  "aws_waf_token": "浏览器 cookie 中 aws-waf-token 的原始值",
+  "site_auth": "可选：浏览器 cookie 中 site_auth 的值"
 }

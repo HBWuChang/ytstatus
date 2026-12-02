@@ -82,9 +82,34 @@
 - `username`：Keycloak 登录用户名或邮箱。
 - `password`：Keycloak 登录密码。
 - `target_email`：要添加会员的账号邮箱，可以与登录账号不同。
-- `basic_username` / `basic_password`：VIPTest 网站网关的 HTTP Basic 凭据，仅发送给 `https://www.viptest.co`，不会转发给 Keycloak。
-- `site_auth`：网站网关改用 cookie 后必填。从已登录浏览器复制 `site_auth` cookie 的值（DevTools → Application → Cookies → `https://www.viptest.co`）。网关会随每次响应续期 7 天，长期不用需重新复制。
+- `basic_username`：网关用户名（通常是 `support`）。
+- `basic_password`：可选的静态网关密码。留空时插件调用 `viptest-site-access.10m.py` 自动取密；网关返回 401 时会强制刷新一次再重试。
+- `site_access_username` / `site_access_password`：Site Access 查询页自身的 HTTP Basic 凭据（打开 `/site-access` 时浏览器弹窗所填，通常也是 `support`）。
+- `site_access_site`：要取密的站点名（默认 `VIPTest`），需与查询页列表中的名称一致。
+- `site_access_password_ttl`：取到的密码缓存秒数（默认 480，即查询页会话有效期附近）。
+- `aws_waf_token`：浏览器 `aws-waf-token` cookie 的原始值。站点已接入 AWS WAF，缺失或过期会返回 `202 x-amzn-waf-action: challenge`，此时重新从 DevTools 复制即可。
+- `site_auth`：可选。旧的网关 cookie，浏览器仍有时可填；留空则只依赖 Basic 凭据。
 - `totp`：单账号 Google Authenticator 迁移链接、普通 `otpauth://totp/` 链接或 Base32 密钥。多账号迁移链接会拒绝执行。
+
+### Site Access 取密脚本
+
+`plugins/viptest-site-access.10m.py` 用同一套 Keycloak 账号（密码 + TOTP）登录 `https://www.viptest.co/site-access`，列出所有可查 Basic 密码的站点，并对所选站点调用 `POST /site-access/reveal` 取回密码。`plugins/viptest-vip.1m.py` 会自动调用它，也可单独使用：
+
+```sh
+python3 plugins/viptest-site-access.10m.py --list              # id<TAB>站点<TAB>账号
+python3 plugins/viptest-site-access.10m.py --list --json       # JSON 数组
+python3 plugins/viptest-site-access.10m.py --password          # 只输出默认站点密码
+python3 plugins/viptest-site-access.10m.py --get VIPTest --json # 指定站点，带账号信息
+python3 plugins/viptest-site-access.10m.py --get 1 --copy      # 取密并写入剪贴板
+```
+
+- 登录状态缓存：Cookie 罐（含 Keycloak SSO、站点会话和 WAF token）保存在 `.viptest-site-access-cookies.txt`，权限 `600`。Keycloak 会话有效时直接复用，不再输入密码和 TOTP；站点会话过期后由 SSO 静默续期。
+- 密码缓存：取到的密码按站点写入 `.viptest-site-access.json`（权限 `600`），`site_access_password_ttl` 秒内直接复用；`--no-cache` 强制重新登录取密。
+- 菜单模式（无参数）只读本地缓存，不发起网络请求；点击站点项即取密并复制。首次使用先点 **刷新站点列表**。
+- 失败信息写 stderr 并以非 0 退出，便于被 `viptest-vip.1m.py` 捕获。`--debug` 输出阶段、请求方法/路径、HTTP 状态和跳转，不输出密码、OTP 或请求体。
+- 共用 TOTP 解析在 `lib/viptest_common.py`，不放 `plugins/`，避免被 SwiftBar 当成插件；脚本运行时自动把 `lib` 加入 `sys.path`。
+
+抓包对应关系（2026-12-02）：`GET /site-access`（Basic）→ 登录表单 `_csrf` → `POST /site-access` → Keycloak `client_id=de4-basic-auth` 密码表单 → OTP 表单 → `GET /site-access/list`（`tr[data-site-id]` 表格）→ `POST /site-access/reveal`（`_csrf` + `id`，`X-Requested-With: XMLHttpRequest`）返回 `{"password":"..."}`。
 
 操作步骤：
 

@@ -10,3 +10,4 @@ rt-auth.json
 
 sp/auth.json
 sp/run-log.jsonl
+.viptest-site-access*

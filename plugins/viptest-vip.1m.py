@@ -4,13 +4,10 @@
 """
 import base64
 import fcntl
-import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
 import re
-import struct
 import subprocess
 import sys
 import time
@@ -18,13 +15,18 @@ import ssl
 import traceback
 from html.parser import HTMLParser
 from http.cookiejar import Cookie, CookieJar
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.error import HTTPError, URLError
-from urllib.request import build_opener, HTTPCookieProcessor, HTTPRedirectHandler, Request, BaseHandler
+from urllib.request import build_opener, HTTPCookieProcessor, HTTPRedirectHandler, Request
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True  # Keep the repo free of __pycache__
+sys.path.insert(0, str(ROOT / 'lib'))
+from viptest_common import PluginError, otp_settings, totp
+
 CONFIG = ROOT / 'viptest-config.json'
 STATE = ROOT / '.viptest-state.json'
+SITE_ACCESS = Path(__file__).resolve().with_name('viptest-site-access.10m.py')
 BASE = 'https://www.viptest.co'
 AUTH = 'https://auth.successfulmatch.com'
 REASON = 'Test account / CS account.'
@@ -77,10 +79,6 @@ def log_exception(exc):
         log(f'  {Path(frame.filename).name}:{frame.lineno} in {frame.name}')
 
 
-class PluginError(Exception):
-    pass
-
-
 def notify(title, message):
     """Match adb-shot's macOS notification behavior; failures are non-fatal."""
     script = [
@@ -93,67 +91,6 @@ def notify(title, message):
                        check=False, timeout=10, capture_output=True)
     except (OSError, subprocess.SubprocessError):
         pass
-
-
-def pb_fields(data):
-    def varint(pos):
-        value = 0
-        for shift in range(0, 70, 7):
-            b = data[pos]
-            pos += 1
-            value |= (b & 127) << shift
-            if b < 128:
-                return value, pos
-        raise ValueError('Invalid protobuf')
-    pos = 0
-    while pos < len(data):
-        tag, pos = varint(pos)
-        if tag & 7 == 0:
-            value, pos = varint(pos)
-        elif tag & 7 == 2:
-            size, pos = varint(pos)
-            value = data[pos:pos + size]
-            if len(value) != size:
-                raise ValueError('Truncated protobuf')
-            pos += size
-        else:
-            raise ValueError('Unsupported protobuf field')
-        yield tag >> 3, value
-
-
-def otp_settings(value):
-    if value.startswith('otpauth-migration://'):
-        # Query '+' may be literal base64; do not turn it into a space.
-        q = parse_qs(urlsplit(value).query.replace('+', '%2B'))
-        raw = q['data'][0]
-        fields = list(pb_fields(base64.urlsafe_b64decode(raw + '=' * (-len(raw) % 4))))
-        entries = [dict(pb_fields(v)) for k, v in fields if k == 1]
-        if len(entries) != 1:
-            raise PluginError('TOTP 迁移链接必须仅包含一个账号')
-        entry = entries[0]
-        if entry.get(6) != 2 or entry.get(4) not in (1, 2, 3) or entry.get(5) not in (1, 2):
-            raise PluginError('不支持的 OTP 类型、算法或位数')
-        return entry[1], {1: 'sha1', 2: 'sha256', 3: 'sha512'}[entry[4]], {1: 6, 2: 8}[entry[5]], 30
-    if value.startswith('otpauth://totp/'):
-        q = parse_qs(urlsplit(value).query)
-        secret = q['secret'][0]
-        algorithm = q.get('algorithm', ['SHA1'])[0].lower()
-        digits = int(q.get('digits', ['6'])[0])
-        period = int(q.get('period', ['30'])[0])
-    else:
-        secret, algorithm, digits, period = value, 'sha1', 6, 30
-    if algorithm not in ('sha1', 'sha256', 'sha512') or digits not in (6, 8) or period <= 0:
-        raise PluginError('不支持的 TOTP 参数')
-    secret = secret.replace(' ', '').upper()
-    return base64.b32decode(secret + '=' * (-len(secret) % 8)), algorithm, digits, period
-
-
-def totp(value, now=None):
-    secret, algorithm, digits, period = otp_settings(value)
-    digest = hmac.new(secret, struct.pack('>Q', int(time.time() if now is None else now) // period), algorithm).digest()
-    offset = digest[-1] & 15
-    number = struct.unpack('>I', digest[offset:offset + 4])[0] & 0x7fffffff
-    return str(number % (10 ** digits)).zfill(digits)
 
 
 class Page(HTMLParser):
@@ -202,70 +139,93 @@ def checked_url(url):
     return url
 
 
-class SafeRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        log(f'HTTP {code} 跳转 → {safe_url(newurl)}')
+class Redirect(Exception):
+    def __init__(self, code, url):
+        self.code, self.url = code, url
+
+
+class StopRedirect(HTTPRedirectHandler):
+    """Follow redirects manually so every hop keeps browser-like headers and fresh cookies."""
+
+    def http_error_301(self, req, fp, code, msg, headers):
+        fp.close()
+        location = headers.get('Location')
+        if not location:
+            raise PluginError('跳转响应缺少 Location')
+        newurl = urljoin(req.full_url, location)
         checked_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        log(f'HTTP {code} 跳转 → {safe_url(newurl)}')
+        raise Redirect(code, newurl)
 
-
-class GatewayAuth(BaseHandler):
-    def __init__(self, config):
-        username = config.get('basic_username', '')
-        password = config.get('basic_password', '')
-        self.value = None
-        if username or password:
-            if not username or not password or ':' in username:
-                raise PluginError('请完整配置 basic_username / basic_password，用户名不能包含冒号')
-            self.value = 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
-
-    def https_request(self, req):
-        # Applied anew to each redirect, never copied to the Keycloak host.
-        if self.value and urlsplit(req.full_url).netloc == 'www.viptest.co':
-            req.add_unredirected_header('Authorization', self.value)
-        return req
+    http_error_302 = http_error_303 = http_error_307 = http_error_308 = http_error_301
 
 
 class Client:
     def __init__(self, config=None):
         config = config or {}
+        username = config.get('basic_username', '')
+        password = config.get('basic_password', '')
+        if not username or not password or ':' in username:
+            raise PluginError('请完整配置 basic_username / basic_password，用户名不能包含冒号')
+        self.auth = 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
         self.jar = CookieJar()
-        if config.get('site_auth'):
-            # Gateway cookie copied from the browser; the site refreshes it on every response.
-            self.jar.set_cookie(Cookie(0, 'site_auth', config['site_auth'], None, False, 'www.viptest.co', True,
-                                       False, '/', True, True, None, False, None, None, {}))
-        self.opener = build_opener(HTTPCookieProcessor(self.jar), SafeRedirect(), GatewayAuth(config))
+        for name, key in (('site_auth', 'site_auth'), ('aws-waf-token', 'aws_waf_token')):
+            # Cookies copied from the browser; the site refreshes its own cookies on every response.
+            if config.get(key):
+                self.jar.set_cookie(Cookie(0, name, config[key], None, False, 'www.viptest.co', True,
+                                           False, '/', True, True, None, False, None, None, {}))
+        self.opener = build_opener(HTTPCookieProcessor(self.jar), StopRedirect())
 
     def request(self, url, fields=None, ajax=False, referer=None):
-        headers = {'User-Agent': USER_AGENT,
-                   'Accept': 'application/json, text/javascript, */*; q=0.01' if ajax else 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                   'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'}
-        if fields is not None:
-            headers['Content-Type'] = 'application/x-www-form-urlencoded'
-            headers['Origin'] = AUTH if urlsplit(url).netloc == urlsplit(AUTH).netloc else BASE
-        if ajax:
-            headers['X-Requested-With'] = 'XMLHttpRequest'
-        if referer:
-            headers['Referer'] = referer
-        req = Request(checked_url(url), data=None if fields is None else urlencode(fields).encode(), headers=headers)
-        started = time.monotonic()
-        log(f'{req.get_method()} {safe_url(url)}')
-        try:
-            response = self.opener.open(req, timeout=30)
-        except HTTPError as exc:
-            # Classify known gateway responses, never print raw HTML or headers.
-            body = exc.read(65536).lower()
-            if exc.headers.get('WWW-Authenticate', '').lower().startswith('basic'):
-                exc.diagnostic = '站点网关要求认证，尚未进入 Keycloak；请在配置中填入浏览器里的 site_auth cookie 或更新 Basic 凭据'
-            elif b'human verification' in body or b'captcha' in body:
-                exc.diagnostic = '站点网关要求人机验证，尚未完成当前请求'
-            log(f'HTTP {exc.code}，{time.monotonic() - started:.2f}s')
-            exc.close()
-            raise
-        with response:
-            body = response.read()
-            log(f'HTTP {response.status}，{len(body)} bytes，{time.monotonic() - started:.2f}s，{safe_url(response.geturl())}')
-            return response.geturl(), body.decode('utf-8')
+        for _ in range(10):
+            headers = {'User-Agent': USER_AGENT,
+                       'Accept': 'application/json, text/javascript, */*; q=0.01' if ajax else 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'}
+            if fields is not None:
+                headers['Content-Type'] = 'application/x-www-form-urlencoded'
+                headers['Origin'] = AUTH if urlsplit(url).netloc == urlsplit(AUTH).netloc else BASE
+            if ajax:
+                headers['X-Requested-With'] = 'XMLHttpRequest'
+            if referer:
+                headers['Referer'] = referer
+            if urlsplit(url).netloc == 'www.viptest.co':
+                headers['Authorization'] = self.auth
+            req = Request(checked_url(url), data=None if fields is None else urlencode(fields).encode(), headers=headers)
+            # Send cookies as a regular header so the cookie jar does not inject them ahead of
+            # the browser-like headers; every hop is rebuilt by this loop.
+            self.jar.add_cookie_header(req)
+            cookie = req.unredirected_hdrs.pop('Cookie', None)
+            if cookie:
+                req.add_header('Cookie', cookie)
+            started = time.monotonic()
+            log(f'{req.get_method()} {safe_url(url)}')
+            try:
+                response = self.opener.open(req, timeout=30)
+            except Redirect as hop:
+                log(f'{time.monotonic() - started:.2f}s')
+                referer, url = url, hop.url
+                if hop.code in (301, 302, 303):
+                    fields = None
+                continue
+            except HTTPError as exc:
+                # Classify known gateway responses, never print raw HTML or headers.
+                body = exc.read(65536).lower()
+                if (exc.headers.get('x-amzn-waf-action') or '').lower() in ('challenge', 'captcha'):
+                    exc.diagnostic = '站点 WAF 要求人机验证；请从浏览器复制 aws-waf-token cookie 到 aws_waf_token'
+                elif exc.headers.get('WWW-Authenticate', '').lower().startswith('basic'):
+                    exc.diagnostic = '站点网关要求认证，尚未进入 Keycloak；请更新 Basic 凭据或 aws_waf_token'
+                elif b'human verification' in body or b'captcha' in body:
+                    exc.diagnostic = '站点网关要求人机验证，尚未完成当前请求'
+                log(f'HTTP {exc.code}，{time.monotonic() - started:.2f}s')
+                exc.close()
+                raise
+            with response:
+                body = response.read()
+                if (response.headers.get('x-amzn-waf-action') or '').lower() in ('challenge', 'captcha'):
+                    raise PluginError('站点 WAF 要求人机验证；请从浏览器复制 aws-waf-token cookie 到 aws_waf_token')
+                log(f'HTTP {response.status}，{len(body)} bytes，{time.monotonic() - started:.2f}s，{safe_url(response.geturl())}')
+                return response.geturl(), body.decode('utf-8')
+        raise PluginError('跳转次数过多，已停止')
 
     def login(self, config):
         stage('读取 Censor 登录入口')
@@ -332,9 +292,19 @@ def read_config():
     config['target_email'] = config['target_email'].strip()
     if not re.fullmatch(r'[^\s@|]+@[^\s@|]+\.[^\s@|]+', config['target_email']):
         raise PluginError('目标邮箱格式不正确')
-    if config.get('site_auth') is not None:
-        if not isinstance(config['site_auth'], str) or not re.fullmatch(r'[\x21-\x7e]+', config['site_auth']):
-            raise PluginError('site_auth 必须是浏览器 cookie 的原始值（不含空格、分号或换行）')
+    username = config.get('basic_username')
+    if not isinstance(username, str) or not username.strip() or ':' in username:
+        raise PluginError('请配置 basic_username（网关用户名，不能含冒号）')
+    config['basic_username'] = username.strip()
+    if config.get('basic_password') is not None:
+        if not isinstance(config['basic_password'], str) or re.search(r'[\r\n]', config['basic_password']):
+            raise PluginError('basic_password 必须是单行字符串')
+    if not config.get('basic_password') and not may_lookup(config):
+        raise PluginError('请配置 basic_password，或保留 basic_password_lookup=true 由 Site Access 自动取密')
+    for name in ('site_auth', 'aws_waf_token'):
+        if config.get(name):
+            if not isinstance(config[name], str) or not re.fullmatch(r'[\x21-\x7e]+', config[name]):
+                raise PluginError(name + ' 必须是浏览器 cookie 的原始值（不含空格、分号或换行）')
     otp_settings(config['totp'])
     return config
 
@@ -353,6 +323,59 @@ def save_state(value):
     tmp.replace(STATE)
 
 
+def may_lookup(config):
+    return config.get('basic_password_lookup', True) is not False and SITE_ACCESS.is_file()
+
+
+def lookup_password(config, force=False):
+    """Run the Site Access helper; return the gateway password for the configured site."""
+    if not SITE_ACCESS.is_file():
+        raise PluginError('缺少 plugins/viptest-site-access.10m.py，无法自动获取网关密码')
+    site = config.get('site_access_site') or 'VIPTest'
+    command = [sys.executable, str(SITE_ACCESS), '--password', '--json', '--site', site]
+    if force:
+        command.append('--no-cache')
+    stage('通过 Site Access 获取网关密码')
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PluginError('调用 Site Access 取密脚本失败：' + describe_error(exc)) from None
+    if done.returncode != 0:
+        lines = [line for line in (done.stderr or '').splitlines() if line.strip()]
+        raise PluginError('Site Access 取密失败：' + (lines[-1] if lines else f'脚本返回 {done.returncode}'))
+    try:
+        data = json.loads(done.stdout)
+        password = data['password']
+    except (ValueError, KeyError, TypeError):
+        raise PluginError('Site Access 取密输出格式不正确') from None
+    if not isinstance(password, str) or not password or re.search(r'\s', password):
+        raise PluginError('Site Access 返回的密码格式不正确')
+    account = data.get('account')
+    if account and account != config['basic_username']:
+        raise PluginError(f'Site Access 返回的账号 {account} 与 basic_username 不一致')
+    log(f'已从 Site Access 获取站点 {site} 的网关密码')
+    return password
+
+
+def connect(config):
+    """Login to Censor; re-fetch a rotated gateway password once on HTTP 401."""
+    if not config.get('basic_password'):
+        config = dict(config, basic_password=lookup_password(config))
+    for attempt in (0, 1):
+        try:
+            client = Client(config)
+            client.login(config)
+            return client
+        except HTTPError as exc:
+            if attempt or exc.code != 401 or not may_lookup(config):
+                raise
+            if not (exc.headers.get('WWW-Authenticate') or '').lower().startswith('basic'):
+                raise
+            stage('网关密码已轮换，重新获取')
+            config = dict(config, basic_password=lookup_password(config, force=True))
+    raise PluginError('站点网关认证失败')
+
+
 def run(action):
     os.umask(0o077)
     stage('读取配置并检查操作锁')
@@ -369,8 +392,7 @@ def run(action):
             raise PluginError('上次提交结果不明，请先到后台核查，再点击“已核查，解除提交锁”')
         if action == '--add' and time.time() - state.get('submitted_at', 0) < 60:
             raise PluginError('刚刚已提交，请等待 60 秒后再操作')
-        client = Client(config)
-        client.login(config)
+        client = connect(config)
         edit, payload = client.prepare(email)
         if action == '--check':
             message = f'连接检查通过：{email}，用户 {payload["Profile[user_id]"]}'
