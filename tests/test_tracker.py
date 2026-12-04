@@ -17,7 +17,6 @@ RT_CONFIG = {
     'state_names': ['Todo'],
     'project_ids': [],
     'expiration_field': 'Expiration time',
-    'expiration_property': m.RT_EXPIRATION_PROPERTY,
     'timezone': 'Asia/Shanghai',
     'auth_file': '/tmp/rt-auth.json',
     'meta_file': '/tmp/rt-meta-test.json',
@@ -90,6 +89,28 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(seen[0]['per_page'], 100)
         self.assertEqual(seen[1]['cursor'], '100:1:0')
 
+    def test_project_rows_merge_and_reset_cursor(self):
+        pages = [
+            {'results': [{'id': 'a', 'due_at': None}],
+             'next_page_results': True, 'next_cursor': '100:1:0'},
+            {'results': [{'id': 'b', 'due_at': None}]},
+            {'results': [{'id': 'c', 'due_at': None}]},
+        ]
+        seen = []
+
+        def fake(config, meta, path, parameters):
+            seen.append((path, dict(parameters)))
+            return pages.pop(0)
+
+        with patch.object(m, 'rt_request', side_effect=fake):
+            rows = m.rt_project_issue_rows(RT_CONFIG, META)
+        self.assertEqual([row['id'] for row in rows], ['a', 'b', 'c'])
+        self.assertEqual([row['project_id'] for row in rows],
+                         [m.RT_DUE_PROJECT_IDS[0]] * 2 + [m.RT_DUE_PROJECT_IDS[1]])
+        self.assertEqual([params['cursor'] for _, params in seen],
+                         ['100:0:0', '100:1:0', '100:0:0'])
+        self.assertTrue(seen[2][0].endswith(f'/projects/{m.RT_DUE_PROJECT_IDS[1]}/issues/'))
+
     def test_repeated_cursor_fails(self):
         page = {'results': [{'id': '1'}], 'next_page_results': True, 'next_cursor': 'same'}
         with patch.object(m, 'rt_request', return_value=page):
@@ -128,21 +149,21 @@ class TrackerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.rebuild_rt_meta(dict(RT_CONFIG, state_names=['Missing']))
 
-    def test_snapshot_reads_property_and_sorts(self):
+    def test_snapshot_reads_due_date_and_sorts(self):
         rows = [
-            {'id': 'a', 'name': 'no exp', 'project_id': 'p', 'sequence_id': 2, m.RT_EXPIRATION_PROPERTY: None},
+            {'id': 'a', 'name': 'no exp', 'project_id': 'p', 'sequence_id': 2, 'due_at': None,
+             'customproperty_eae923a5-714e-56a6-bcd9-e079260ff689': '2026-11-01T10:00:00Z'},
             {'id': 'b', 'name': 'later', 'project_id': 'p', 'sequence_id': 3,
-             m.RT_EXPIRATION_PROPERTY: '2026-11-20T10:00:00Z'},
+             'due_at': '2026-11-20T10:00:00Z'},
             {'id': 'c', 'name': 'sooner', 'project_id': 'p', 'sequence_id': 1,
-             m.RT_EXPIRATION_PROPERTY: '2026-11-12T09:00:00Z'},
+             'due_at': '2026-11-12T09:00:00Z'},
         ]
         config = dict(RT_CONFIG)
-        with patch.object(m, 'rt_meta', return_value=META), patch.object(m, 'rt_issue_rows', return_value=rows):
+        with patch.object(m, 'rt_meta', return_value=META), patch.object(m, 'rt_project_issue_rows', return_value=rows):
             snapshot = m.fetch_plane_snapshot(config)
         self.assertEqual([issue['idReadable'] for issue in snapshot['issues']], ['DE4-1', 'DE4-3', 'DE4-2'])
-        self.assertEqual(snapshot['issues'][0]['expiration_status'], 'recorded')
-        self.assertEqual(snapshot['issues'][-1]['expiration_status'], 'unset')
         self.assertEqual(m.format_issue_expiration(config, snapshot['issues'][0]), '2026-11-12 17:00')
+        self.assertEqual(m.format_issue_expiration(config, snapshot['issues'][-1]), '未设置截止日期')
 
     def test_expired_session_rebuilds_once(self):
         calls = []
@@ -158,15 +179,14 @@ class TrackerTests(unittest.TestCase):
                 raise m.RtSessionExpired('expired')
             return []
 
-        with patch.object(m, 'rt_meta', side_effect=fake_meta), patch.object(m, 'rt_issue_rows', side_effect=fake_rows):
+        with patch.object(m, 'rt_meta', side_effect=fake_meta), patch.object(m, 'rt_project_issue_rows', side_effect=fake_rows):
             m.fetch_plane_snapshot(dict(RT_CONFIG))
         self.assertEqual(calls, [False, True])
 
-    def test_bad_expiration_property_value(self):
-        with self.assertRaises(ValueError):
-            m.rt_expiration_ms('2026-11-20T10:00:00', 'Expiration time')
-        with self.assertRaises(ValueError):
-            m.rt_expiration_ms(123, 'Expiration time')
+    def test_bad_due_date_value(self):
+        for value in ('2026-11-20T10:00:00', '2026-02-30', 123):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                m.rt_due_at_ms(value)
 
     def test_youtrack_expiration_unchanged(self):
         self.assertEqual(m.issue_expiration({'expiration_field': 'Expiration time'},

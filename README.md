@@ -26,7 +26,7 @@
 
 ## RT（Plane）适配
 
-`https://rt.utui.cc/mason/` 基于 Plane Community Edition。插件改用 **工作区级接口** `GET /api/workspaces/{workspace}/issues/`，该接口只接受 `Cookie: session-id`，不接受个人令牌（`X-API-Key` 访问 `/api/...` 一律 401；v1 API 没有等价端点，且此版本明确拒绝 PQL/filters、工单列表也不返回自定义字段）。会话通过 RT 的 Keycloak 自动登录获得，与 `viptest-vip.1m.py` 是同一个 realm（`auth.successfulmatch.com/realms/ms`，`client_id=rt_system`）。
+`https://rt.utui.cc/mason/` 基于 Plane Community Edition。插件改用 **项目级接口** `GET /api/workspaces/{workspace}/projects/{project_id}/issues/`，该接口只接受 `Cookie: session-id`，不接受个人令牌。会话通过 RT 的 Keycloak 自动登录获得，与 `viptest-vip.1m.py` 是同一个 realm（`auth.successfulmatch.com/realms/ms`，`client_id=rt_system`）。
 
 在本地 `config.json` 增加以下字段即可启用；原 YouTrack 字段及其他插件配置保留：
 
@@ -36,8 +36,7 @@
   "plane": {
     "base_url": "https://rt.utui.cc",
     "workspace": "mason",
-    "state_names": ["Todo"],
-    "project_ids": []
+    "state_names": ["Todo"]
   }
 }
 ```
@@ -54,18 +53,17 @@
 
 - 登录流程：`GET /auth/keycloak/` → Keycloak 密码表单（`kc-form-login`）→ TOTP 表单（`kc-otp-login-form`）→ 回调 `https://rt.utui.cc/auth/keycloak/callback/`，落到 `session-id` cookie（有效期 7 天）。
 - `state_names` 精确匹配状态名（不区分大小写），默认只统计分配给当前登录用户的 Todo，不含 UI Todo。插件启动时会用 `/api/workspaces/{workspace}/states/` 把名称解析成状态 id，之后用服务端 `filters` 过滤。
-- `project_ids` 为空时统计可见的所有项目；填写项目 UUID 会作为 `project_id__in` 下发；任一项目不可访问时报错而不是显示残缺总数。
-- 菜单日期直接取 RT 自定义字段 `Expiration time` 的**当前值**（默认属性 id 为 `customproperty_eae923a5-714e-56a6-bcd9-e079260ff689`，可用 `expiration_property` 覆盖），按时间升序并显示北京时间；空值显示“未设置过期时间”。若该属性值不是带时区的 ISO 时间会直接报错，不会静默当成“无过期时间”。
+- 分别查询 DE4 和 Engineer 的项目事项列表，合并后按截止时间（`due_at`）升序显示，时间使用配置时区。空值显示“未设置截止日期”，排在最后。
 - 月榜功能已停用：RT 迁移后 `completed_at` 全部为空，`completed_at__gte` 查询始终返回 0，因此不再请求 `members/`，菜单也不再显示排名。原实现保留在 `get_monthly_ranking` 的注释说明里。
 - 请求与缓存（每页固定 100 条，与浏览器抓包一致）：
 
   | 场景 | 请求 | 说明 |
   | --- | --- | --- |
-  | 冷启动 / 元数据过期（7 天） | 4 | `users/me` + `projects` + `states` + `issues` |
-  | 每轮刷新 | 1 | 仅 `issues?per_page=100&filters=…`，26 条约 140KB |
+  | 冷启动 / 元数据过期（7 天） | 至少 5 次数据请求 | 读取用户、项目、状态及两份事项列表 |
+  | 每轮刷新 | 至少 2 | 每个项目至少请求一页 |
   | 60 秒内重复刷新 | 0 | 命中 `.rt-cache.json` |
-  | `--refresh` | 1 | 跳过数据缓存与互斥，复用登录态 |
-  | `--relogin` | 5 | 强制重新登录并重建元数据 |
+  | `--refresh` | 至少 2 | 刷新两份项目列表，复用登录态 |
+  | `--relogin` | 依登录和分页而定 | 强制重新登录并重建元数据 |
 
 - 失效兜底：`401/403` 或 `filters` 被拒（400 `invalid_filter_field`）时自动重建会话与元数据并重试一次；登录失败（密码、TOTP、Keycloak 页面变更）会显示可读错误而不是 0 条。
 - `.rt-cache.json`（数据，60 秒）与 `.rt-meta.json`（登录态 + 用户/状态/项目映射，7 天）权限均为 `600`，已随 `.rt-*` 加入 Git 忽略；`rt-auth.json` 同样被忽略。

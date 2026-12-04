@@ -23,7 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -33,12 +33,15 @@ from zoneinfo import ZoneInfo
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
 PAGE_SIZE = 100
 RT_REFRESH_SECONDS = 60
-RT_CACHE_VERSION = 3
+RT_CACHE_VERSION = 5
+RT_DUE_PROJECT_IDS = (
+    "7229e05c-e4e2-5e0b-bb2f-77fc426e1e12",  # DE4
+    "9fc01e0a-e544-548f-8811-50a5629c22d3",  # Engineer
+)
 RT_META_VERSION = 1
 RT_META_TTL = 7 * 86400
 RT_KEYCLOAK_HOST = "auth.successfulmatch.com"
 RT_KEYCLOAK_AUTH = f"https://{RT_KEYCLOAK_HOST}"
-RT_EXPIRATION_PROPERTY = "customproperty_eae923a5-714e-56a6-bcd9-e079260ff689"
 RT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
@@ -77,9 +80,6 @@ def load_config() -> dict:
                 raise ValueError(f"{key} 必须为字符串数组")
         if not config["state_names"]:
             raise ValueError("state_names 不能为空")
-        config["expiration_property"] = str(
-            config.get("expiration_property", RT_EXPIRATION_PROPERTY)
-        ).strip()
         auth_file = Path(config.get("auth_file") or CONFIG_PATH.parent / "rt-auth.json")
         config["auth_file"] = str(auth_file if auth_file.is_absolute()
                                   else CONFIG_PATH.parent / auth_file)
@@ -375,10 +375,6 @@ def rebuild_rt_meta(config: dict) -> dict:
     missing = sorted(wanted - {str(state.get("name") or "").casefold() for state in picked})
     if missing:
         raise ValueError("RT 未找到状态: " + ", ".join(missing))
-    known = {project["id"] for project in projects}
-    absent = [pid for pid in config["project_ids"] if pid not in known]
-    if absent:
-        raise ValueError("project_ids 中有不可访问的项目: " + ", ".join(absent))
     meta.update(
         user_id=user["id"],
         state_ids={str(state["name"]): state["id"] for state in picked},
@@ -410,9 +406,27 @@ def rt_issue_rows(config: dict, meta: dict) -> list[dict]:
     """按抓包参数每页 100 条拉取；服务端已过滤负责人与状态。"""
     workspace = urllib.parse.quote(config["workspace"], safe="")
     parameters = {"per_page": PAGE_SIZE, "filters": rt_filters(config, meta)}
-    rows, ids, cursors = [], set(), set()
+    return rt_paginated_rows(config, meta, f"/api/workspaces/{workspace}/issues/", parameters)
+
+
+def rt_project_issue_rows(config: dict, meta: dict) -> list[dict]:
+    workspace = urllib.parse.quote(config["workspace"], safe="")
+    filters = rt_filters({**config, "project_ids": []}, meta)
+    rows = {}
+    for project_id in RT_DUE_PROJECT_IDS:
+        path = f"/api/workspaces/{workspace}/projects/{project_id}/issues/"
+        parameters = {"order_by": "-created_at", "sub_issue": "true", "filters": filters,
+                      "layout": "list", "cursor": "100:0:0", "per_page": PAGE_SIZE}
+        for row in rt_paginated_rows(config, meta, path, parameters):
+            rows.setdefault(row["id"], {**row, "project_id": project_id})
+    return list(rows.values())
+
+
+def rt_paginated_rows(config: dict, meta: dict, path: str, parameters: dict) -> list[dict]:
+    rows, ids = [], set()
+    cursors = {parameters["cursor"]} if "cursor" in parameters else set()
     while True:
-        data = rt_request(config, meta, f"/api/workspaces/{workspace}/issues/", parameters)
+        data = rt_request(config, meta, path, parameters)
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise ValueError("RT 返回了非预期的数据格式")
         for row in data["results"]:
@@ -431,18 +445,31 @@ def rt_issue_rows(config: dict, meta: dict) -> list[dict]:
         parameters["cursor"] = cursor
 
 
-def rt_expiration_ms(value: object, property_name: str) -> int | None:
+def rt_due_date_ms(value: object) -> int | None:
     if value in (None, ""):
         return None
-    if not isinstance(value, str):
-        raise ValueError(f"{property_name} 不是合法时间值")
     try:
-        date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        due_date = date.fromisoformat(value)
+        if due_date.isoformat() != value:
+            raise ValueError
+    except (TypeError, ValueError) as error:
+        raise ValueError("RT 截止日期必须为 YYYY-MM-DD") from error
+    return int(datetime(due_date.year, due_date.month, due_date.day,
+                        tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def rt_due_at_ms(value: object) -> int | None:
+    if value is None:
+        return None
+    try:
+        if not isinstance(value, str):
+            raise ValueError
+        deadline = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if deadline.tzinfo is None:
+            raise ValueError
     except ValueError as error:
-        raise ValueError(f"{property_name} 无法解析: {value}") from error
-    if date.tzinfo is None:
-        raise ValueError(f"{property_name} 缺少时区")
-    return int(date.timestamp() * 1000)
+        raise ValueError("RT due_at 必须为带时区的 ISO 时间") from error
+    return int(deadline.timestamp() * 1000)
 
 
 def plane_snapshot(config: dict) -> dict:
@@ -486,24 +513,23 @@ def fetch_plane_snapshot(config: dict) -> dict:
     force = "--relogin" in sys.argv
     try:
         meta = rt_meta(config, force=force)
-        rows = rt_issue_rows(config, meta)
+        rows = rt_project_issue_rows(config, meta)
     except (RtSessionExpired, RtBadFilter):
         meta = rt_meta(config, force=True)
-        rows = rt_issue_rows(config, meta)
-    property_name = config["expiration_property"]
+        rows = rt_project_issue_rows(config, meta)
     issues = []
     for row in rows:
         identifier = meta["identifiers"].get(row.get("project_id"))
         readable = f"{identifier}-{row['sequence_id']}" if identifier and row.get("sequence_id") else row["id"]
-        application = row.get(property_name)
-        expiration = rt_expiration_ms(application, config["expiration_field"])
+        if "due_at" not in row:
+            raise ValueError("RT 项目响应缺少 due_at")
+        expiration = rt_due_at_ms(row["due_at"])
         issues.append({
             "id": row["id"],
             "idReadable": readable,
             "summary": row.get("name"),
             "project": row.get("project_id"),
             "state": row.get("state_id") or row.get("state"),
-            "expiration_status": "recorded" if expiration is not None else "unset",
             "expiration_ms": expiration,
         })
     issues.sort(key=lambda issue: issue_expiration_sort_key(config, issue))
@@ -561,12 +587,9 @@ def issue_expiration_sort_key(config: dict, issue: dict) -> tuple:
 
 
 def format_issue_expiration(config: dict, issue: dict) -> str:
-    if config.get("provider") == "plane":
-        if issue.get("expiration_status") != "recorded":
-            return "未设置过期时间"
     expiration = issue_expiration(config, issue)
     if expiration is None:
-        return "无过期时间"
+        return "未设置截止日期" if config.get("provider") == "plane" else "无过期时间"
     timezone = ZoneInfo(config["timezone"])
     return datetime.fromtimestamp(expiration / 1000, timezone).strftime("%Y-%m-%d %H:%M")
 
@@ -688,7 +711,7 @@ def main() -> int:
         link_label = "打开 RT 工作区" if label == "RT" else "在 YouTrack 中查看筛选结果"
         print(f'{link_label} | href="{search_url}"')
         if label == "RT":
-            print("过期时间取自 RT 字段 Expiration time 的当前值（北京时间）；月榜已停用")
+            print("截止时间取自 DE4 和 Engineer 的 due_at · 月榜已停用")
             print(f"同步时间: {plane_snapshot(config).get('synced_at', '')} · 自动同步间隔 1 分钟")
         if issues:
             plugin_path = str(Path(__file__).resolve())
