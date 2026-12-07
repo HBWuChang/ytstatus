@@ -1,0 +1,22 @@
+name = "appsc2email"
+main = "src/index.js"
+compatibility_date = "2026-11-30"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "appsc2email.040905.xyz", custom_domain = true }]
+
+[vars]
+APP_NAME = "App Store"
+EMAIL_FROM = "appsc2email@040905.xyz"
+EMAIL_TO = "bian_xie@qq.com"
+
+[[send_email]]
+name = "EMAIL"
+
+[[durable_objects.bindings]]
+name = "DELIVERIES"
+class_name = "EventDelivery"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["EventDelivery"]
