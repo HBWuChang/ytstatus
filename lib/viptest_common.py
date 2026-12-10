@@ -1,8 +1,11 @@
 """VIPTest 插件共用的 OTP 解析与生成工具。"""
 import base64
 import hmac
+import json
+import os
 import struct
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -69,3 +72,21 @@ def totp(value, now=None):
     offset = digest[-1] & 15
     number = struct.unpack('>I', digest[offset:offset + 4])[0] & 0x7fffffff
     return str(number % (10 ** digits)).zfill(digits)
+
+
+def otp_gate(state, period=30):
+    """Sleep until the next TOTP step if the previous code was submitted in this step."""
+    try:
+        last = float(json.loads(state.read_text()).get('at', 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        last = 0
+    now = time.time()
+    if last and int(now // period) == int(last // period):
+        time.sleep(period - now % period + 1)
+
+
+def otp_mark(state):
+    tmp = Path(str(state) + '.tmp')
+    tmp.write_text(json.dumps({'at': time.time()}))
+    os.chmod(tmp, 0o600)
+    tmp.replace(state)

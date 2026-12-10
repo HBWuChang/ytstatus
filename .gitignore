@@ -11,3 +11,6 @@ rt-auth.json
 sp/auth.json
 sp/run-log.jsonl
 .viptest-site-access*
+.viptest-otp*
+.viptest-browser-profile*
+.viptest-vip-profile*
